@@ -106,7 +106,8 @@ static void *download(void *arg)
     origin = net_connect_origin(entry->host, entry->port);
     if (origin < 0)
         goto finish;
-    net_set_socket_timeout(origin);
+    if (net_set_socket_timeout(origin) < 0)
+        goto finish;
 
     int authority_size;
     if (strchr(entry->host, ':')) {

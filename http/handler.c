@@ -29,7 +29,11 @@ void *handle_client(void *arg)
     char request[REQUEST_SIZE];
     size_t used = 0;
     int complete = 0;
-    net_set_socket_timeout(client);
+    if (net_set_socket_timeout(client) < 0) {
+        perror("client socket timeout");
+        close(client);
+        return NULL;
+    }
     while (used + 1 < sizeof(request)) {
         ssize_t count = recv(client, request + used, sizeof(request) - used - 1, 0);
         if (count < 0 && errno == EINTR)
