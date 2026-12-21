@@ -2,7 +2,6 @@
 
 #include "handler.h"
 
-#include "../cache/cache.h"
 #include "../net/net.h"
 #include "request.h"
 
@@ -23,7 +22,9 @@ static void error_response(int client, int code, const char *message)
 
 void *handle_client(void *arg)
 {
-    int client = *(int *)arg;
+    ClientArgs *client_args = arg;
+    int client = client_args->client;
+    Cache *cache = client_args->cache;
     free(arg);
     char request[REQUEST_SIZE];
     size_t used = 0;
@@ -55,13 +56,13 @@ void *handle_client(void *arg)
         if (!url) {
             error_response(client, 400, "Bad Request");
         } else {
-            CacheEntry *entry = cache_get_entry(url, parsed.headers);
+            CacheEntry *entry = cache_get_entry(cache, url, parsed.headers);
             if (!entry)
                 error_response(client, 502, "Bad Gateway");
             else if (cache_serve(client, entry) < 0)
                 error_response(client, 502, "Bad Gateway");
             if (entry)
-                cache_release(entry);
+                cache_release(cache, entry);
         }
     }
     free(url);

@@ -11,6 +11,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "cache/cache.h"
 #include "http/handler.h"
 
 int main(int argc, char **argv)
@@ -53,6 +54,15 @@ int main(int argc, char **argv)
         perror("bind/listen");
         return EXIT_FAILURE;
     }
+
+    Cache cache;
+    int error = cache_init(&cache);
+    if (error) {
+        fprintf(stderr, "cache_init: %s\n", strerror(error));
+        close(server);
+        return EXIT_FAILURE;
+    }
+
     printf("Proxy listens on port %s\n", port);
     while(1) {
         int client = accept(server, NULL, NULL);
@@ -62,12 +72,13 @@ int main(int argc, char **argv)
             perror("accept");
             continue;
         }
-        int *argument = malloc(sizeof(*argument));
+        ClientArgs *argument = malloc(sizeof(*argument));
         if (!argument) {
             close(client);
             continue;
         }
-        *argument = client;
+        argument->client = client;
+        argument->cache = &cache;
         pthread_t thread;
         if (pthread_create(&thread, NULL, handle_client, argument) != 0) {
             close(client);

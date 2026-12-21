@@ -8,7 +8,8 @@
 #include <strings.h>
 
 /* Разбираем обычный absolute-form URL, который клиент посылает прокси. */
-int request_parse_url(const char *url, char **host, char **port, char **path)
+int request_parse_url(const char *url, char *storage, size_t storage_size,
+                      UrlParts *parts)
 {
     if (strncasecmp(url, "http://", 7) != 0)
         return -1;
@@ -45,28 +46,46 @@ int request_parse_url(const char *url, char **host, char **port, char **path)
     if (host_end == host_begin || (port_begin && port_begin == end))
         return -1;
 
-    *host = strndup(host_begin, (size_t)(host_end - host_begin));
-    *port = port_begin ? strndup(port_begin, (size_t)(end - port_begin)) : strdup("80");
-    if (!*host || !*port || !**port)
-        return -1;
-
     const char *fragment = strchr(end, '#');
     size_t suffix_size = fragment ? (size_t)(fragment - end) : strlen(end);
-    if (!suffix_size || *end == '#')
-        *path = strdup("/");
-    else if (*end == '/')
-        *path = strndup(end, suffix_size);
-    else if (*end == '?') {
-        size_t query_size = suffix_size;
-        *path = malloc(query_size + 2);
-        if (*path) {
-            (*path)[0] = '/';
-            memcpy(*path + 1, end, query_size);
-            (*path)[query_size + 1] = '\0';
-        }
-    } else
-        *path = strdup("/");
-    return *path ? 0 : -1;
+    size_t host_size = (size_t)(host_end - host_begin);
+    size_t port_size = port_begin ? (size_t)(end - port_begin) : 2;
+    size_t path_size = suffix_size ? suffix_size : 1;
+    int add_slash = suffix_size && *end == '?';
+    if (add_slash)
+        path_size++;
+
+    size_t needed = host_size + 1 + port_size + 1 + path_size + 1;
+    if (needed > storage_size)
+        return -1;
+
+    char *position = storage;
+    parts->host = position;
+    memcpy(position, host_begin, host_size);
+    position[host_size] = '\0';
+    position += host_size + 1;
+
+    parts->port = position;
+    if (port_begin) {
+        memcpy(position, port_begin, port_size);
+        position[port_size] = '\0';
+    } else {
+        memcpy(position, "80", 3);
+    }
+    position += port_size + 1;
+
+    parts->path = position;
+    if (!suffix_size || *end == '#') {
+        memcpy(position, "/", 2);
+    } else if (add_slash) {
+        position[0] = '/';
+        memcpy(position + 1, end, suffix_size);
+        position[path_size] = '\0';
+    } else {
+        memcpy(position, end, suffix_size);
+        position[suffix_size] = '\0';
+    }
+    return 0;
 }
 
 /* Читаем одну HTTP-строку запроса и находим Host, не разбирая заголовки вслепую. */
@@ -148,14 +167,12 @@ char *request_url(const Request *request)
     if (!url)
         return NULL;
 
-    char *host = NULL, *port = NULL, *path = NULL;
-    if (request_parse_url(url, &host, &port, &path) < 0) {
+    char storage[REQUEST_SIZE + 8];
+    UrlParts parts;
+    if (request_parse_url(url, storage, sizeof(storage), &parts) < 0) {
         free(url);
         url = NULL;
     }
-    free(host);
-    free(port);
-    free(path);
     return url;
 }
 
