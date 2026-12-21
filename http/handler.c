@@ -1,0 +1,71 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "handler.h"
+
+#include "../cache/cache.h"
+#include "../net/net.h"
+#include "request.h"
+
+#include <errno.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+static void error_response(int client, int code, const char *message)
+{
+    char response[256];
+    int size = snprintf(response, sizeof(response), "HTTP/1.0 %d %s\r\nConnection: close\r\n\r\n%s\n", code, message, message);
+    if (size > 0) net_send_all(client, response, (size_t)size);
+}
+
+void *handle_client(void *arg)
+{
+    int client = *(int *)arg;
+    free(arg);
+    char request[REQUEST_SIZE];
+    size_t used = 0;
+    int complete = 0;
+    net_set_socket_timeout(client);
+    while (used + 1 < sizeof(request)) {
+        ssize_t count = recv(client, request + used, sizeof(request) - used - 1, 0);
+        if (count < 0 && errno == EINTR)
+            continue;
+        if (count <= 0)
+            break;
+        used += (size_t)count;
+        request[used] = '\0';
+        if (strstr(request, "\r\n\r\n")) {
+            complete = 1;
+            break;
+        }
+    }
+    request[used] = '\0';
+
+    Request parsed;
+    char *url = NULL;
+    if (!complete || request_parse(request, &parsed) < 0) {
+        error_response(client, 400, "Bad Request");
+    } else if (strcmp(parsed.method, "GET") != 0) {
+        error_response(client, 501, "Not Implemented");
+    } else {
+        url = request_url(&parsed);
+        if (!url) {
+            error_response(client, 400, "Bad Request");
+        } else {
+            CacheEntry *entry = cache_get_entry(url, parsed.headers);
+            if (!entry)
+                error_response(client, 502, "Bad Gateway");
+            else if (cache_serve(client, entry) < 0)
+                error_response(client, 502, "Bad Gateway");
+            if (entry)
+                cache_release(entry);
+        }
+    }
+    free(url);
+    close(client);
+    return NULL;
+}
+
