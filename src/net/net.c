@@ -1,6 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
-#include "net.h"
+#include "net/net.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -124,8 +124,7 @@ int net_connect_origin(const char *host, const char *port)
     int fd = -1;
     for (struct addrinfo *address = addresses; address; address = address->ai_next) {
         fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
-        if (fd >= 0 && connect_with_timeout(fd, address->ai_addr,
-                                            address->ai_addrlen) == 0)
+        if (fd >= 0 && connect_with_timeout(fd, address->ai_addr, address->ai_addrlen) == 0)
             break;
         if (fd >= 0)
             close(fd);

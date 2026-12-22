@@ -1,10 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
 
-#include "handler.h"
+#include "http/handler.h"
 
-#include "forward.h"
-#include "../net/net.h"
-#include "request.h"
+#include "http/forward.h"
+#include "net/net.h"
+#include "http/request.h"
 
 #include <errno.h>
 #include <pthread.h>

@@ -1,9 +1,9 @@
 #define _POSIX_C_SOURCE 200809L
 
-#include "cache.h"
+#include "cache/cache.h"
 
-#include "../http/request.h"
-#include "../net/net.h"
+#include "http/request.h"
+#include "net/net.h"
 
 #include <errno.h>
 #include <pthread.h>

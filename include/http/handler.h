@@ -1,7 +1,7 @@
 #ifndef HTTP_HANDLER_H
 #define HTTP_HANDLER_H
 
-#include "../cache/cache.h"
+#include "cache/cache.h"
 
 typedef struct {
     int client;

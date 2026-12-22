@@ -1,8 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 
-#include "forward.h"
+#include "http/forward.h"
 
-#include "../net/net.h"
+#include "net/net.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -11,7 +11,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#include "request.h"
+#include "http/request.h"
 
 int forward_request(int client, const Request *request, const char *url,
                     const char *body, size_t body_size)
@@ -35,8 +35,12 @@ int forward_request(int client, const Request *request, const char *url,
         goto finish;
 
     char outgoing[REQUEST_SIZE];
-    int outgoing_size = snprintf(outgoing, sizeof(outgoing),"%s %s HTTP/1.0\r\nHost: %s\r\n", "Connection: close\r\n%s\r\n", request->method, parts.path, authority, request->headers);
-    
+    int outgoing_size = snprintf(outgoing, sizeof(outgoing),
+                                 "%s %s HTTP/1.0\r\nHost: %s\r\n"
+                                 "Connection: close\r\n%s\r\n",
+                                 request->method, parts.path, authority,
+                                 request->headers);
+
     if (outgoing_size < 0 || (size_t)outgoing_size >= sizeof(outgoing) ||
         net_send_all(origin, outgoing, (size_t)outgoing_size) < 0)
         goto finish;

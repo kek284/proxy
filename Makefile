@@ -1,13 +1,16 @@
 CC ?= gcc
+CPPFLAGS ?=
 CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Wpedantic -pthread
 
 all: proxy
 
-SOURCES = proxy.c http/handler.c http/forward.c http/request.c cache/cache.c net/net.c
-HEADERS = http/handler.h http/forward.h http/request.h cache/cache.h net/net.h
+SOURCES = src/proxy.c src/http/handler.c src/http/forward.c src/http/request.c \
+	  src/cache/cache.c src/net/net.c
+HEADERS = include/http/handler.h include/http/forward.h include/http/request.h \
+	  include/cache/cache.h include/net/net.h
 
 proxy: $(SOURCES) $(HEADERS)
-	$(CC) $(CFLAGS) $(SOURCES) -o proxy
+	$(CC) $(CPPFLAGS) -Iinclude $(CFLAGS) $(SOURCES) -o proxy
 
 clean:
 	rm -f proxy
