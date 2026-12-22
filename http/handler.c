@@ -2,6 +2,7 @@
 
 #include "handler.h"
 
+#include "forward.h"
 #include "../net/net.h"
 #include "request.h"
 
@@ -29,6 +30,7 @@ void *handle_client(void *arg)
     char request[REQUEST_SIZE];
     size_t used = 0;
     int complete = 0;
+
     if (net_set_socket_timeout(client) < 0) {
         perror("client socket timeout");
         close(client);
@@ -40,6 +42,7 @@ void *handle_client(void *arg)
             continue;
         if (count <= 0)
             break;
+        
         used += (size_t)count;
         request[used] = '\0';
         if (strstr(request, "\r\n\r\n")) {
@@ -48,18 +51,22 @@ void *handle_client(void *arg)
         }
     }
     request[used] = '\0';
+    char *header_end = strstr(request, "\r\n\r\n");
+    size_t body_offset = header_end ? (size_t)(header_end + 4 - request) : used;
 
     Request parsed;
     char *url = NULL;
+
     if (!complete || request_parse(request, &parsed) < 0) {
         error_response(client, 400, "Bad Request");
-    } else if (strcmp(parsed.method, "GET") != 0) {
+    } else if (strcmp(parsed.method, "CONNECT") == 0) {
         error_response(client, 501, "Not Implemented");
     } else {
         url = request_url(&parsed);
+        
         if (!url) {
             error_response(client, 400, "Bad Request");
-        } else {
+        } else if (strcmp(parsed.method, "GET") == 0 && parsed.content_length == 0) {
             CacheEntry *entry = cache_get_entry(cache, url, parsed.headers);
             if (!entry)
                 error_response(client, 502, "Bad Gateway");
@@ -67,6 +74,23 @@ void *handle_client(void *arg)
                 error_response(client, 502, "Bad Gateway");
             if (entry)
                 cache_release(cache, entry);
+        } else {
+            size_t body_size = used > body_offset ? used - body_offset : 0;
+            
+            if (body_size > parsed.content_length)
+                body_size = parsed.content_length;
+            int result = 1;
+            
+            if (parsed.expect_continue && body_size < parsed.content_length) {
+                static const char continue_response[] = "HTTP/1.1 100 Continue\r\n\r\n";
+                if (net_send_all(client, continue_response, sizeof(continue_response) - 1) < 0)
+                    result = 0;
+            }
+            if (result > 0)
+                result = forward_request(client, &parsed, url,
+                                         request + body_offset, body_size);
+            if (result < 0)
+                error_response(client, 502, "Bad Gateway");
         }
     }
     free(url);

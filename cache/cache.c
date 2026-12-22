@@ -109,16 +109,12 @@ static void *download(void *arg)
     if (net_set_socket_timeout(origin) < 0)
         goto finish;
 
-    int authority_size;
-    if (strchr(entry->host, ':')) {
-        authority_size = strcmp(entry->port, "80") == 0
-            ? snprintf(authority, sizeof(authority), "[%s]", entry->host)
-            : snprintf(authority, sizeof(authority), "[%s]:%s", entry->host, entry->port);
-    } else {
-        authority_size = strcmp(entry->port, "80") == 0
-            ? snprintf(authority, sizeof(authority), "%s", entry->host)
-            : snprintf(authority, sizeof(authority), "%s:%s", entry->host, entry->port);
-    }
+    UrlParts parts = {
+        .host = entry->host,
+        .port = entry->port,
+        .path = entry->path,
+    };
+    int authority_size = request_format_authority(authority, sizeof(authority), &parts);
     if (authority_size < 0 || (size_t)authority_size >= sizeof(authority))
         goto finish;
 

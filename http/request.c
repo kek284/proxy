@@ -24,6 +24,7 @@ int request_parse_url(const char *url, char *storage, size_t storage_size,
     const char *host_begin = begin;
     const char *host_end = end;
     const char *port_begin = NULL;
+    
     if (*begin == '[') {
         host_begin = begin + 1;
         host_end = memchr(host_begin, ']', (size_t)(end - host_begin));
@@ -48,9 +49,11 @@ int request_parse_url(const char *url, char *storage, size_t storage_size,
 
     const char *fragment = strchr(end, '#');
     size_t suffix_size = fragment ? (size_t)(fragment - end) : strlen(end);
+    
     size_t host_size = (size_t)(host_end - host_begin);
     size_t port_size = port_begin ? (size_t)(end - port_begin) : 2;
     size_t path_size = suffix_size ? suffix_size : 1;
+    
     int add_slash = suffix_size && *end == '?';
     if (add_slash)
         path_size++;
@@ -88,6 +91,18 @@ int request_parse_url(const char *url, char *storage, size_t storage_size,
     return 0;
 }
 
+int request_format_authority(char *buffer, size_t size, const UrlParts *parts)
+{
+    if (strchr(parts->host, ':')) {
+        if (strcmp(parts->port, "80") == 0)
+            return snprintf(buffer, size, "[%s]", parts->host);
+        return snprintf(buffer, size, "[%s]:%s", parts->host, parts->port);
+    }
+    if (strcmp(parts->port, "80") == 0)
+        return snprintf(buffer, size, "%s", parts->host);
+    return snprintf(buffer, size, "%s:%s", parts->host, parts->port);
+}
+
 /* Читаем одну HTTP-строку запроса и находим Host, не разбирая заголовки вслепую. */
 int request_parse(char *text, Request *request)
 {
@@ -105,32 +120,71 @@ int request_parse(char *text, Request *request)
 
     request->host[0] = '\0';
     request->headers[0] = '\0';
+    request->content_length = 0;
+    request->has_content_length = 0;
+    request->expect_continue = 0;
+    
     char *line = line_end + 2;
     while (*line && !(line[0] == '\r' && line[1] == '\n')) {
         line_end = strstr(line, "\r\n");
         if (!line_end)
             return -1;
+        
         *line_end = '\0';
         char *colon = strchr(line, ':');
+        
         if (!colon || colon == line)
             return -1;
         *colon = '\0';
         char *value = colon + 1;
+        
         while (*value == ' ' || *value == '\t')
             value++;
+        
         if (strcasecmp(line, "Host") == 0) {
             size_t size = strlen(value);
+            
             while (size && (value[size - 1] == ' ' || value[size - 1] == '\t'))
                 value[--size] = '\0';
             if (!size || size >= sizeof(request->host) || request->host[0])
                 return -1;
             memcpy(request->host, value, size + 1);
         } else if (strcasecmp(line, "Content-Length") == 0) {
-            if (!*value || strspn(value, "0") != strlen(value))
+            if (!*value || request->has_content_length)
                 return -1;
+            
+            size_t length = 0;
+            
+            for (const char *digit = value; *digit; digit++) {
+                if (*digit < '0' || *digit > '9')
+                    return -1;
+                size_t number = (size_t)(*digit - '0');
+                if (length > ((size_t)-1 - number) / 10)
+                    return -1;
+                length = length * 10 + number;
+            }
+            
+            request->content_length = length;
+            request->has_content_length = 1;
+            *colon = ':';
+
+            size_t used = strlen(request->headers);
+            size_t size = strlen(line);
+            
+            if (used + size + 2 >= sizeof(request->headers))
+                return -1;
+            
+            memcpy(request->headers + used, line, size);
+            memcpy(request->headers + used + size, "\r\n", 3);
         } else if (strcasecmp(line, "Transfer-Encoding") == 0) {
             return -1;
-            
+        } else if (strcasecmp(line, "Expect") == 0) {
+            size_t size = strlen(value);
+            while (size && (value[size - 1] == ' ' || value[size - 1] == '\t'))
+                value[--size] = '\0';
+            if (strcasecmp(value, "100-continue") != 0 || request->expect_continue)
+                return -1;
+            request->expect_continue = 1;
         } else if (strcasecmp(line, "Connection") != 0 &&
                    strcasecmp(line, "Proxy-Connection") != 0 &&
                    strcasecmp(line, "Proxy-Authorization") != 0 &&
