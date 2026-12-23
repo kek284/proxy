@@ -6,6 +6,7 @@
 #include "net/net.h"
 
 #include <errno.h>
+#include <stdbool.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,41 +18,49 @@
 
 enum { BUFFER_SIZE = 16384, CACHE_SECONDS = 10 };
 
+//CacheEntry хранит загруженный ответ и состояние его загрузки
 struct CacheEntry {
-    char *key;
     char *host;
     char *port;
     char *path;
-    char *headers;
     int file;
-    size_t url_size;
     size_t ready;
     size_t users;
-    int finished;
-    int failed;
+    bool finished;
+    bool failed;
     struct timespec expires;
     pthread_mutex_t lock;
     pthread_cond_t changed;
-    struct CacheEntry *next;
     char data[];
 };
 
-static int time_reached(struct timespec now, struct timespec deadline)
+//Индекс хранит ключ запроса и ссылку на отдельную запись с ответом
+struct CacheIndex {
+    char *key;
+    char *headers;
+    size_t url_size;
+    size_t hash;
+    CacheEntry *entry;
+    CacheIndex *next;
+    char data[];
+};
+
+static bool time_reached(struct timespec now, struct timespec deadline)
 {
     return now.tv_sec > deadline.tv_sec ||
            (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec);
 }
 
-static int entry_expired(CacheEntry *entry, struct timespec now)
+static bool entry_expired(CacheEntry *entry, struct timespec now)
 {
     pthread_mutex_lock(&entry->lock);
-    int expired = entry->finished &&
-                  (entry->failed || time_reached(now, entry->expires));
+    bool expired = entry->finished &&
+                   (entry->failed || time_reached(now, entry->expires));
     pthread_mutex_unlock(&entry->lock);
     return expired;
 }
 
-/* Освобождаем запись целиком: строки лежат рядом с самой записью в одном блоке. */
+// Освобождаем запись целиком. строки лежат рядом с самой записью в одном блоке
 static void destroy_entry(CacheEntry *entry)
 {
     close(entry->file);
@@ -60,30 +69,35 @@ static void destroy_entry(CacheEntry *entry)
     free(entry);
 }
 
-/* Удаление вынесено отдельно, чтобы обход кэша оставался понятным. */
-static void remove_expired_entries(Cache *cache, struct timespec now)
+// Вызывается под cache->lock для одной корзины хеш-таблицы
+static void remove_expired_entries(Cache *cache, size_t bucket,
+                                   struct timespec now)
 {
-    CacheEntry **link = &cache->entries;
+    CacheIndex **link = &cache->buckets[bucket];
     while (*link) {
-        CacheEntry *entry = *link;
+        CacheIndex *index = *link;
+        CacheEntry *entry = index->entry;
+        /* Клиентов нет, а entry_expired проверяет finished под entry->lock */
         if (entry->users == 0 && entry_expired(entry, now)) {
-            *link = entry->next;
+            *link = index->next;
             destroy_entry(entry);
+            free(index);
+            cache->entry_count--;
         } else {
-            link = &entry->next;
+            link = &index->next;
         }
     }
 }
 
-static void finish_download(CacheEntry *entry, int failed)
+static void finish_download(CacheEntry *entry, bool failed)
 {
     struct timespec now;
     if (!failed && clock_gettime(CLOCK_MONOTONIC, &now) < 0)
-        failed = 1;
+        failed = true;
 
     pthread_mutex_lock(&entry->lock);
     entry->failed = failed;
-    entry->finished = 1;
+    entry->finished = true;
     if (!failed) {
         entry->expires.tv_sec = now.tv_sec + CACHE_SECONDS;
         entry->expires.tv_nsec = now.tv_nsec;
@@ -95,9 +109,10 @@ static void finish_download(CacheEntry *entry, int failed)
 /* Поток загрузки публикует байты только после записи их во временный файл. */
 static void *download(void *arg)
 {
-    CacheEntry *entry = arg;
+    CacheIndex *index = arg;
+    CacheEntry *entry = index->entry;
     int origin = -1;
-    int failed = 1;
+    bool failed = true;
     size_t offset = 0;
     char request[REQUEST_SIZE];
     char authority[REQUEST_SIZE];
@@ -121,7 +136,7 @@ static void *download(void *arg)
     int request_size = snprintf(request, sizeof(request),
                                 "GET %s HTTP/1.0\r\nHost: %s\r\n"
                                 "Connection: close\r\n%s\r\n",
-                                entry->path, authority, entry->headers);
+                                entry->path, authority, index->headers);
     if (request_size < 0 || (size_t)request_size >= sizeof(request) ||
         net_send_all(origin, request, (size_t)request_size) < 0)
         goto finish;
@@ -165,35 +180,124 @@ finish:
 
 int cache_init(Cache *cache)
 {
-    cache->entries = NULL;
-    return pthread_mutex_init(&cache->lock, NULL);
+    cache->bucket_count = CACHE_INITIAL_BUCKET_COUNT;
+    cache->entry_count = 0;
+    cache->cleanup_bucket = 0;
+    cache->buckets = calloc(cache->bucket_count, sizeof(*cache->buckets));
+    if (!cache->buckets)
+        return ENOMEM;
+
+    int error = pthread_mutex_init(&cache->lock, NULL);
+    if (error) {
+        free(cache->buckets);
+        cache->buckets = NULL;
+    }
+    return error;
 }
 
-static int same_request(const CacheEntry *entry, const char *url,
-                        size_t url_size, const char *headers)
+static bool same_request(const CacheIndex *index, const char *url,
+                         size_t url_size, const char *headers, size_t hash)
 {
-    return entry->url_size == url_size &&
-           memcmp(entry->key, url, url_size) == 0 &&
-           entry->key[url_size] == '\n' &&
-           strcmp(entry->headers, headers) == 0;
+    return index->hash == hash && index->url_size == url_size &&
+           memcmp(index->key, url, url_size) == 0 &&
+           index->key[url_size] == '\n' &&
+           strcmp(index->headers, headers) == 0;
+}
+
+static size_t hash_text(size_t hash, const char *text)
+{
+    const unsigned char *byte = (const unsigned char *)text;
+    while (*byte) {
+        hash = hash * 33u ^ *byte;
+        byte++;
+    }
+    return hash;
+}
+
+static size_t request_hash(const char *url, const char *headers)
+{
+    size_t hash = hash_text(5381u, url);
+    hash = hash * 33u ^ 0xffu;
+    return hash_text(hash, headers);
+}
+
+/* Очищаем корзину и ищем ключ за один проход под cache->lock */
+static CacheEntry *find_entry(Cache *cache, size_t bucket, const char *url,
+                              size_t url_size, const char *headers,
+                              size_t hash, struct timespec now)
+{
+    CacheIndex **link = &cache->buckets[bucket];
+    while (*link) {
+        CacheIndex *index = *link;
+        CacheEntry *entry = index->entry;
+        if (entry->users == 0 && entry_expired(entry, now)) {
+            *link = index->next;
+            destroy_entry(entry);
+            free(index);
+            cache->entry_count--;
+            continue;
+        }
+        if (same_request(index, url, url_size, headers, hash)) {
+            entry->users++;
+            return entry;
+        }
+        link = &index->next;
+    }
+    return NULL;
+}
+
+/* Удваиваем число корзин, когда цепочки начинают расти */
+static void grow_table(Cache *cache)
+{
+    if (cache->entry_count / cache->bucket_count < 2)
+        return;
+
+    size_t new_count = cache->bucket_count * 2;
+    if (new_count <= cache->bucket_count)
+        return;
+
+    CacheIndex **new_buckets = calloc(new_count, sizeof(*new_buckets));
+    if (!new_buckets)
+        return;
+
+    for (size_t i = 0; i < cache->bucket_count; i++) {
+        CacheIndex *index = cache->buckets[i];
+        while (index) {
+            CacheIndex *next = index->next;
+            size_t bucket = index->hash % new_count;
+            index->next = new_buckets[bucket];
+            new_buckets[bucket] = index;
+            index = next;
+        }
+    }
+
+    free(cache->buckets);
+    cache->buckets = new_buckets;
+    cache->bucket_count = new_count;
+    cache->cleanup_bucket = 0;
 }
 
 CacheEntry *cache_get_entry(Cache *cache, const char *url, const char *headers)
 {
     size_t url_size = strlen(url);
     size_t headers_size = strlen(headers);
+    size_t hash = request_hash(url, headers);
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
         return NULL;
 
     pthread_mutex_lock(&cache->lock);
-    remove_expired_entries(cache, now);
-    for (CacheEntry *entry = cache->entries; entry; entry = entry->next) {
-        if (same_request(entry, url, url_size, headers)) {
-            entry->users++;
-            pthread_mutex_unlock(&cache->lock);
-            return entry;
-        }
+    size_t bucket = hash % cache->bucket_count;
+    size_t cleanup_bucket = cache->cleanup_bucket;
+    cache->cleanup_bucket = (cache->cleanup_bucket + 1) % cache->bucket_count;
+    if (cleanup_bucket != bucket)
+        remove_expired_entries(cache, cleanup_bucket, now);
+
+    CacheEntry *existing = find_entry(cache, bucket, url, url_size, headers,
+                                      hash, now);
+    if (existing) {
+        pthread_mutex_unlock(&cache->lock);
+        return existing;
     }
 
     char parsed_storage[REQUEST_SIZE + 8];
@@ -206,21 +310,14 @@ CacheEntry *cache_get_entry(Cache *cache, const char *url, const char *headers)
     size_t host_size = strlen(parts.host) + 1;
     size_t port_size = strlen(parts.port) + 1;
     size_t path_size = strlen(parts.path) + 1;
-    size_t storage_size = url_size + headers_size + host_size + port_size + path_size + 2;
-    CacheEntry *entry = calloc(1, sizeof(*entry) + storage_size);
+    size_t entry_size = host_size + port_size + path_size;
+    CacheEntry *entry = calloc(1, sizeof(*entry) + entry_size);
     if (!entry) {
         pthread_mutex_unlock(&cache->lock);
         return NULL;
     }
 
     char *position = entry->data;
-    entry->key = position;
-    memcpy(position, url, url_size);
-    position[url_size] = '\n';
-    position += url_size + 1;
-    entry->headers = position;
-    memcpy(position, headers, headers_size + 1);
-    position += headers_size + 1;
     entry->host = position;
     memcpy(position, parts.host, host_size);
     position += host_size;
@@ -229,7 +326,6 @@ CacheEntry *cache_get_entry(Cache *cache, const char *url, const char *headers)
     position += port_size;
     entry->path = position;
     memcpy(position, parts.path, path_size);
-    entry->url_size = url_size;
     entry->file = -1;
 
     char filename[] = "/tmp/proxy-cache-XXXXXX";
@@ -251,14 +347,33 @@ CacheEntry *cache_get_entry(Cache *cache, const char *url, const char *headers)
         return NULL;
     }
 
+    size_t index_size = url_size + headers_size + 2;
+    CacheIndex *index = calloc(1, sizeof(*index) + index_size);
+    if (!index) {
+        destroy_entry(entry);
+        pthread_mutex_unlock(&cache->lock);
+        return NULL;
+    }
+    index->key = index->data;
+    memcpy(index->key, url, url_size);
+    index->key[url_size] = '\n';
+    index->headers = index->key + url_size + 1;
+    memcpy(index->headers, headers, headers_size + 1);
+    index->url_size = url_size;
+    index->hash = hash;
+    index->entry = entry;
+
     entry->users = 1;
-    entry->next = cache->entries;
-    cache->entries = entry;
+    bucket = hash % cache->bucket_count;
+    index->next = cache->buckets[bucket];
+    cache->buckets[bucket] = index;
+    cache->entry_count++;
+    grow_table(cache);
 
     pthread_t thread;
-    int error = pthread_create(&thread, NULL, download, entry);
+    int error = pthread_create(&thread, NULL, download, index);
     if (error) {
-        finish_download(entry, 1);
+        finish_download(entry, true);
     } else {
         pthread_detach(thread);
     }
@@ -276,8 +391,8 @@ int cache_serve(int client, CacheEntry *entry)
             pthread_cond_wait(&entry->changed, &entry->lock);
 
         size_t available = entry->ready - offset;
-        int failed = entry->failed;
-        int finished = entry->finished;
+        bool failed = entry->failed;
+        bool finished = entry->finished;
         pthread_mutex_unlock(&entry->lock);
 
         if (available) {

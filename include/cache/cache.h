@@ -1,11 +1,18 @@
 #ifndef PROXY_CACHE_H
 #define PROXY_CACHE_H
 
+#include <stddef.h>
 #include <pthread.h>
 
+enum { CACHE_INITIAL_BUCKET_COUNT = 64 };
+
 typedef struct CacheEntry CacheEntry;
+typedef struct CacheIndex CacheIndex;
 typedef struct {
-    CacheEntry *entries;
+    CacheIndex **buckets;
+    size_t bucket_count;
+    size_t entry_count;
+    size_t cleanup_bucket;
     pthread_mutex_t lock;
 } Cache;
 
