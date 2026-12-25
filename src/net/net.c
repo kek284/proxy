@@ -7,13 +7,21 @@
 #include <limits.h>
 #include <netdb.h>
 #include <poll.h>
+#include <stdio.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
-enum { CONNECT_TIMEOUT_MS = 5000 };
+enum {
+    CONNECT_TIMEOUT_MS = 5000,
+    SOCKET_TIMEOUT_SECONDS = 15,
+    MILLISECONDS_PER_SECOND = 1000,
+    NANOSECONDS_PER_MILLISECOND = 1000000,
+    NANOSECONDS_PER_SECOND = 1000000000,
+    POLL_DESCRIPTOR_COUNT = 1
+};
 
 int net_send_all(int fd, const void *data, size_t size)
 {
@@ -32,7 +40,7 @@ int net_send_all(int fd, const void *data, size_t size)
 
 int net_set_socket_timeout(int fd)
 {
-    struct timeval timeout = {.tv_sec = 15};
+    struct timeval timeout = {.tv_sec = SOCKET_TIMEOUT_SECONDS};
     if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0)
         return -1;
     if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0)
@@ -48,7 +56,10 @@ static int time_left(struct timespec deadline)
 
     long seconds = deadline.tv_sec - now.tv_sec;
     long nanoseconds = deadline.tv_nsec - now.tv_nsec;
-    long milliseconds = seconds * 1000 + (nanoseconds + 999999) / 1000000;
+    long fractional_milliseconds = nanoseconds / NANOSECONDS_PER_MILLISECOND;
+    if (nanoseconds > 0 && nanoseconds % NANOSECONDS_PER_MILLISECOND != 0)
+        fractional_milliseconds++;
+    long milliseconds = seconds * MILLISECONDS_PER_SECOND + fractional_milliseconds;
     if (milliseconds <= 0)
         return 0;
     return milliseconds > INT_MAX ? INT_MAX : (int)milliseconds;
@@ -70,11 +81,13 @@ static int connect_with_timeout(int fd, const struct sockaddr *address,
         struct timespec deadline;
         if (clock_gettime(CLOCK_MONOTONIC, &deadline) < 0)
             return -1;
-        deadline.tv_sec += CONNECT_TIMEOUT_MS / 1000;
-        deadline.tv_nsec += (CONNECT_TIMEOUT_MS % 1000) * 1000000L;
-        if (deadline.tv_nsec >= 1000000000L) {
+        deadline.tv_sec += CONNECT_TIMEOUT_MS / MILLISECONDS_PER_SECOND;
+        deadline.tv_nsec +=
+            (CONNECT_TIMEOUT_MS % MILLISECONDS_PER_SECOND) *
+            NANOSECONDS_PER_MILLISECOND;
+        if (deadline.tv_nsec >= NANOSECONDS_PER_SECOND) {
             deadline.tv_sec++;
-            deadline.tv_nsec -= 1000000000L;
+            deadline.tv_nsec -= NANOSECONDS_PER_SECOND;
         }
 
         struct pollfd poll_fd = {.fd = fd, .events = POLLOUT};
@@ -87,7 +100,7 @@ static int connect_with_timeout(int fd, const struct sockaddr *address,
                 errno = ETIMEDOUT;
                 return -1;
             }
-            ready = poll(&poll_fd, 1, timeout);
+            ready = poll(&poll_fd, POLL_DESCRIPTOR_COUNT, timeout);
         } while (ready < 0 && errno == EINTR);
 
         if (ready == 0) {
@@ -121,14 +134,15 @@ int net_connect_origin(const char *host, const char *port)
     if (getaddrinfo(host, port, &hints, &addresses) != 0)
         return -1;
 
-    int fd = -1;
+    int fd = INVALID_FILE_DESCRIPTOR;
     for (struct addrinfo *address = addresses; address; address = address->ai_next) {
         fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
-        if (fd >= 0 && connect_with_timeout(fd, address->ai_addr, address->ai_addrlen) == 0)
+        if (fd != INVALID_FILE_DESCRIPTOR &&
+            connect_with_timeout(fd, address->ai_addr, address->ai_addrlen) == 0)
             break;
-        if (fd >= 0)
-            close(fd);
-        fd = -1;
+        if (fd != INVALID_FILE_DESCRIPTOR && close(fd) < 0)
+            perror("close origin socket");
+        fd = INVALID_FILE_DESCRIPTOR;
     }
     freeaddrinfo(addresses);
     return fd;

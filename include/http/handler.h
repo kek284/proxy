@@ -5,7 +5,7 @@
 
 typedef struct {
     int client;
-    Cache *cache;
+    Cache cache; // копия дескриптора, внутри которой остаётся общий контейнер
 } ClientArgs;
 
 void *handle_client(void *arg);

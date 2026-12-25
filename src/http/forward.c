@@ -13,19 +13,22 @@
 
 #include "http/request.h"
 
-int forward_request(int client, const Request *request, const char *url,
-                    const char *body, size_t body_size)
+enum { FORWARD_BUFFER_SIZE = 16384 };
+
+ForwardResult forward_request(int client, const Request *request, const char *url,
+                              const char *body, size_t body_size)
 {
-    char parts_storage[REQUEST_SIZE + 8];
+    char parts_storage[URL_PARTS_STORAGE_SIZE];
     UrlParts parts;
     if (request_parse_url(url, parts_storage, sizeof(parts_storage), &parts) < 0) {
-        return -1;
+        return FORWARD_FAILED;
     }
 
     int origin = net_connect_origin(parts.host, parts.port);
-    if (origin < 0)
-        return -1;
-    int result = -1;
+    if (origin == INVALID_FILE_DESCRIPTOR)
+        return FORWARD_FAILED;
+    ForwardResult result = FORWARD_FAILED;
+    char *buffer = NULL;
     if (net_set_socket_timeout(origin) < 0)
         goto finish;
 
@@ -36,8 +39,8 @@ int forward_request(int client, const Request *request, const char *url,
 
     char outgoing[REQUEST_SIZE];
     int outgoing_size = snprintf(outgoing, sizeof(outgoing),
-                                 "%s %s HTTP/1.0\r\nHost: %s\r\n"
-                                 "Connection: close\r\n%s\r\n",
+                                 "%s %s " HTTP_VERSION_10 HTTP_CRLF "Host: %s" HTTP_CRLF
+                                 "Connection: close" HTTP_CRLF "%s" HTTP_CRLF,
                                  request->method, parts.path, authority,
                                  request->headers);
 
@@ -51,16 +54,18 @@ int forward_request(int client, const Request *request, const char *url,
     if (sent_body && net_send_all(origin, body, sent_body) < 0)
         goto finish;
 
-    char buffer[16384];
+    buffer = malloc(FORWARD_BUFFER_SIZE);
+    if (!buffer)
+        goto finish;
     while (sent_body < request->content_length) {
         
         size_t remaining = request->content_length - sent_body;
-        size_t amount = remaining < sizeof(buffer) ? remaining : sizeof(buffer);
+        size_t amount = remaining < FORWARD_BUFFER_SIZE ? remaining : FORWARD_BUFFER_SIZE;
         ssize_t count = recv(client, buffer, amount, 0);
         if (count < 0 && errno == EINTR)
             continue;
         if (count <= 0) {
-            result = 0;
+            result = FORWARD_INTERRUPTED;
             goto finish;
         }
         if (net_send_all(origin, buffer, (size_t)count) < 0)
@@ -69,26 +74,28 @@ int forward_request(int client, const Request *request, const char *url,
     }
 
     size_t response_size = 0;
-    while(1) {
-        ssize_t count = recv(origin, buffer, sizeof(buffer), 0);
+    for (;;) {
+        ssize_t count = recv(origin, buffer, FORWARD_BUFFER_SIZE, 0);
         if (count < 0 && errno == EINTR)
             continue;
         if (count < 0) {
-            result = response_size ? 0 : -1;
+            result = response_size ? FORWARD_INTERRUPTED : FORWARD_FAILED;
             goto finish;
         }
         if (count == 0) {
-            result = 1;
+            result = FORWARD_COMPLETE;
             goto finish;
         }
         if (net_send_all(client, buffer, (size_t)count) < 0) {
-            result = 0;
+            result = FORWARD_INTERRUPTED;
             goto finish;
         }
         response_size += (size_t)count;
     }
 
 finish:
-    close(origin);
+    free(buffer);
+    if (close(origin) < 0)
+        perror("close origin socket");
     return result;
 }

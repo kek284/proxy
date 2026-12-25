@@ -3,8 +3,13 @@
 
 #include "http/request.h"
 
-/* -1: upstream failed before replying, 0: transfer interrupted, 1: complete. */
-int forward_request(int client, const Request *request, const char *url,
-                    const char *body, size_t body_size);
+typedef enum {
+    FORWARD_FAILED,
+    FORWARD_INTERRUPTED,
+    FORWARD_COMPLETE
+} ForwardResult;
+
+ForwardResult forward_request(int client, const Request *request, const char *url,
+                              const char *body, size_t body_size);
 
 #endif
