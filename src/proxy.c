@@ -19,6 +19,7 @@
 enum {
     ARGUMENT_COUNT_WITH_PORT = 2,
     LISTEN_BACKLOG = 128,
+    SYSTEM_CALL_SUCCESS = 0,
     SOCKET_OPTION_ENABLED = 1,
     SOCKET_OPTION_DISABLED = 0
 };
@@ -77,8 +78,8 @@ int main(int argc, char **argv)
             continue;
         }
 
-        if (bind(server_fd, address->ai_addr, address->ai_addrlen) == 0 &&
-            listen(server_fd, LISTEN_BACKLOG) == 0)
+        if (bind(server_fd, address->ai_addr, address->ai_addrlen) == SYSTEM_CALL_SUCCESS &&
+            listen(server_fd, LISTEN_BACKLOG) == SYSTEM_CALL_SUCCESS)
             break;
         if (close(server_fd) < 0)
             perror("close server socket");
